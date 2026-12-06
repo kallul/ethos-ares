@@ -122,7 +122,24 @@ KEEP_TUIS = {
     "T019": "Congenital Abnormality", "T020": "Acquired Abnormality",
     "T190": "Anatomical Abnormality", "T048": "Mental or Behavioral Dysfunction",
     "T049": "Cell or Molecular Dysfunction", "T034": "Laboratory or Test Result",
-    "T060": "Diagnostic Procedure", "T061": "Therapeutic or Preventive Procedure",
+    "T061": "Therapeutic or Preventive Procedure",
+}
+# T060 (Diagnostic Procedure) is left out: "chest X-ray", "ECG" name the test, not its result.
+
+# Abbreviations that scispaCy links to the wrong sense in MIMIC (pilot, Dec 2026):
+#   "ED" emergency department -> Erectile dysfunction;  "RA" room air -> Rheumatoid arthritis;
+#   "MS" mental status -> Multiple sclerosis
+AMBIGUOUS_SPANS = {"ed", "ra", "ms"}
+
+# Generic concepts that carry no patient-specific meaning (pilot top-40 review).
+CUI_STOPLIST = {
+    "C0442739",  # No status change ("unchanged")
+    "C0205160",  # Negative
+    "C0587081",  # Laboratory test finding
+    "C0011900",  # Diagnosis
+    "C0262512",  # History of present illness (finding)
+    "C0332167",  # High risk of
+    "C0205082",  # Severe (severity modifier)
 }
 
 
@@ -211,6 +228,7 @@ def extract(notes, nlp, lookup, batch_size: int, audit_rate: float, seed: int, p
     seg_meta, seg_text = [], []
 
     def flush():
+        t_start = time.time()
         for (note, section), doc in zip(seg_meta, nlp.pipe(seg_text, batch_size=batch_size)):
             for ent in doc.ents:
                 stats["mentions_all"] += 1
@@ -219,6 +237,12 @@ def extract(notes, nlp, lookup, batch_size: int, audit_rate: float, seed: int, p
                     continue
                 cui, name, tuis, score = hit
                 stats["mentions_linked"] += 1
+                if ent.text.strip().lower() in AMBIGUOUS_SPANS:
+                    stats["dropped_ambiguous_abbrev"] += 1
+                    continue
+                if cui in CUI_STOPLIST:
+                    stats["dropped_generic_cui"] += 1
+                    continue
                 kept = [t for t in tuis if t in KEEP_TUIS]
                 if not kept:
                     continue
@@ -237,11 +261,19 @@ def extract(notes, nlp, lookup, batch_size: int, audit_rate: float, seed: int, p
                                                          "cui", "cui_name", "negated")},
                                   "sentence": ent.sent.text.replace("\n", " ")[:300],
                                   "concept_ok_y_n": "", "negation_ok_y_n": ""})
+        elapsed = time.time() - t_start
+        types = Counter(n["note_type"] for n, _ in seg_meta)
+        for t, k in types.items():  # split batch time by segment share
+            stats[f"sec_{t}"] += elapsed * k / max(len(seg_meta), 1)
         seg_meta.clear()
         seg_text.clear()
 
     t0 = time.time()
+    prev_type = None
     for i, note in enumerate(notes, 1):
+        if prev_type is not None and note["note_type"] != prev_type and seg_text:
+            flush()
+        prev_type = note["note_type"]
         stats[f"notes_{note['note_type']}"] += 1
         segs = note_segments(note["note_type"], note["text"])
         if not segs:
@@ -263,6 +295,20 @@ def extract(notes, nlp, lookup, batch_size: int, audit_rate: float, seed: int, p
 # Report (no note text)
 # ----------------------------------------------------------------------------- #
 TOTAL_NOTES = 2_653_148  # MIMIC-IV-Note 2.2, from Step 2
+CORPUS_COUNTS = {"radiology (RR+AR)": (("RR", "AR"), 2_321_355), "DS": (("DS",), 331_793)}
+
+
+def projected_hours(stats: Counter) -> str:
+    parts, total = [], 0.0
+    for label, (types, count) in CORPUS_COUNTS.items():
+        n = sum(stats[f"notes_{t}"] for t in types)
+        sec = sum(stats[f"sec_{t}"] for t in types)
+        if n == 0:
+            return "n/a (pilot lacks a note type)"
+        h = count * sec / n / 3600
+        total += h
+        parts.append(f"{label} {n / max(sec, 1e-9):.1f} notes/s -> {h:.1f} h")
+    return f"{total:.1f} h on one process ({'; '.join(parts)})"
 
 
 def write_report(df: pl.DataFrame, stats: Counter, out: Path, args) -> str:
@@ -274,8 +320,11 @@ def write_report(df: pl.DataFrame, stats: Counter, out: Path, args) -> str:
         f"  |  link threshold {args.link_threshold}",
         f"Notes processed: {stats['notes']:,} ({', '.join(f'{k[6:]} {v:,}' for k, v in stats.items() if k.startswith('notes_'))})",
         f"Notes with no target section: {', '.join(f'{k[11:]} {v:,}' for k, v in stats.items() if k.startswith('no_section_')) or 'none'}",
-        f"Speed: {rate:.1f} notes/s  ->  full corpus of {TOTAL_NOTES:,} notes ~ {TOTAL_NOTES / max(rate, 1e-9) / 3600:.1f} h on one process",
+        f"Speed: {rate:.1f} notes/s overall (sample mix)",
+        f"Projected full corpus ({TOTAL_NOTES:,} notes, weighted by real type mix): {projected_hours(stats)}",
         f"Entity mentions: {stats['mentions_all']:,} found, {stats['mentions_linked']:,} linked to UMLS, "
+        f"{stats['dropped_ambiguous_abbrev']:,} dropped as ambiguous abbreviations, "
+        f"{stats['dropped_generic_cui']:,} dropped as generic concepts, "
         f"{df.height:,} kept after semantic-type filter",
         "",
     ]
@@ -302,6 +351,14 @@ def write_report(df: pl.DataFrame, stats: Counter, out: Path, args) -> str:
         lines += ["", f"## Top 40 of {df['cui'].n_unique():,} distinct concepts",
                   "| CUI | UMLS name | Mentions | Negated |", "| --- | --- | --- | --- |"]
         lines += [f"| {c} | {nm} | {k:,} | {ng:.0%} |" for c, nm, k, ng in top.iter_rows()]
+        forms = (df.filter(pl.col("cui").is_in(top["cui"].head(25).implode()))
+                 .with_columns(pl.col("span").str.to_lowercase().alias("form"))
+                 .filter(pl.col("form").str.split(" ").list.len() <= 4)
+                 .group_by("cui_name", "form").len().filter(pl.col("len") >= 20)
+                 .sort(["cui_name", "len"], descending=[False, True]))
+        lines += ["", "## Frequent wordings of the top 25 concepts (only wordings seen >= 20 times, <= 4 words)",
+                  "| UMLS name | Wording | Count |", "| --- | --- | --- |"]
+        lines += [f"| {nm} | {f} | {k:,} |" for nm, f, k in forms.iter_rows()]
     report = "\n".join(lines) + "\n"
     (out / "report.md").write_text(report)
     return report
