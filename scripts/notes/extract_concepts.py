@@ -146,6 +146,8 @@ CUI_STOPLIST = {
     "C0262512",  # History of present illness (finding)
     "C0332167",  # High risk of
     "C0205082",  # Severe (severity modifier)
+    "C1514893",  # physiologic resolution ("resolved")
+    "C0332293",  # Treated with
 }
 
 
@@ -383,6 +385,43 @@ def parse_quotas(s: str) -> dict[str, int]:
     return q
 
 
+SCHEMA = {"note_id": pl.Utf8, "subject_id": pl.Int64, "hadm_id": pl.Int64, "note_type": pl.Utf8,
+          "section": pl.Utf8, "span": pl.Utf8, "cui": pl.Utf8, "cui_name": pl.Utf8, "tui": pl.Utf8,
+          "link_score": pl.Float64, "negated": pl.Boolean, "uncertain": pl.Boolean, "historical": pl.Boolean,
+          "hypothetical": pl.Boolean, "family": pl.Boolean}
+
+
+def run_full(args, note_dir: Path, out: Path, nlp, lookup) -> None:
+    """Process this shard in chunks of --chunk-notes notes. Each chunk is written as
+    chunk_XXXXX.parquet + .json as soon as it finishes, so memory stays flat and an
+    interrupted run (sleep, crash, Ctrl-C) resumes by skipping finished chunks."""
+    import itertools
+    import json
+
+    notes = (n for n in iter_notes(note_dir) if in_shard(n["note_id"], args.shard, args.num_shards))
+    total, t0 = Counter(), time.time()
+    for k in itertools.count():
+        chunk = list(itertools.islice(notes, args.chunk_notes))
+        if not chunk:
+            break
+        fp, js = out / f"chunk_{k:05d}.parquet", out / f"chunk_{k:05d}.json"
+        if fp.exists() and js.exists():
+            total.update(json.loads(js.read_text()))
+            print(f"  chunk {k}: done earlier, skipped", flush=True)
+            continue
+        rows, _, stats = extract(chunk, nlp, lookup, args.batch_size, 0.0, args.seed + k, 0)
+        pl.DataFrame(rows, schema=SCHEMA).write_parquet(fp)
+        js.write_text(json.dumps(dict(stats)))  # written last: marks the chunk complete
+        total.update(stats)
+        print(f"  chunk {k}: {stats['notes']:,} notes, {len(rows):,} concepts, "
+              f"{stats['notes'] / max(stats['seconds'], 1e-9):.1f} notes/s | shard total "
+              f"{total['notes']:,} notes, {(time.time() - t0) / 3600:.1f} h elapsed", flush=True)
+    df = pl.read_parquet(sorted(out.glob("chunk_*.parquet")))
+    report = write_report(df, total, out, args)
+    print("\n" + report)
+    print(f"Wrote {out}/chunk_*.parquet and report.md")
+
+
 def main(argv=None, pipeline_builder=build_pipeline) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--note-dir", type=Path, required=True)
@@ -395,6 +434,7 @@ def main(argv=None, pipeline_builder=build_pipeline) -> None:
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--audit-rate", type=float, default=None, help="share of mentions copied to audit.csv")
     ap.add_argument("--seed", type=int, default=13)
+    ap.add_argument("--chunk-notes", type=int, default=20000, help="full run: notes per saved chunk")
     args = ap.parse_args(argv)
 
     note_dir = args.note_dir.expanduser()
@@ -405,9 +445,8 @@ def main(argv=None, pipeline_builder=build_pipeline) -> None:
     nlp, lookup = pipeline_builder(args.link_threshold)
 
     if args.all:
-        notes = (n for n in iter_notes(note_dir) if in_shard(n["note_id"], args.shard, args.num_shards))
-        audit_rate = args.audit_rate if args.audit_rate is not None else 0.0
-        progress = 5000
+        run_full(args, note_dir, out, nlp, lookup)
+        return
     else:
         quotas = parse_quotas(args.sample)
         print(f"Sampling pilot notes {quotas} (one pass over the files)...", flush=True)
@@ -418,11 +457,7 @@ def main(argv=None, pipeline_builder=build_pipeline) -> None:
     print("Extracting...", flush=True)
     rows, audit, stats = extract(notes, nlp, lookup, args.batch_size, audit_rate, args.seed, progress)
 
-    schema = {"note_id": pl.Utf8, "subject_id": pl.Int64, "hadm_id": pl.Int64, "note_type": pl.Utf8,
-              "section": pl.Utf8, "span": pl.Utf8, "cui": pl.Utf8, "cui_name": pl.Utf8, "tui": pl.Utf8,
-              "link_score": pl.Float64, "negated": pl.Boolean, "uncertain": pl.Boolean, "historical": pl.Boolean,
-              "hypothetical": pl.Boolean, "family": pl.Boolean}
-    df = pl.DataFrame(rows, schema=schema)
+    df = pl.DataFrame(rows, schema=SCHEMA)
     df.write_parquet(out / "concepts.parquet")
     if audit:
         pl.DataFrame(audit).write_csv(out / "audit.csv")
