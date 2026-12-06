@@ -128,8 +128,14 @@ KEEP_TUIS = {
 
 # Abbreviations that scispaCy links to the wrong sense in MIMIC (pilot, Dec 2026):
 #   "ED" emergency department -> Erectile dysfunction;  "RA" room air -> Rheumatoid arthritis;
-#   "MS" mental status -> Multiple sclerosis
-AMBIGUOUS_SPANS = {"ed", "ra", "ms"}
+#   "MS" mental status -> Multiple sclerosis;  "RR" respiratory rate -> RR genotype
+# and sub-labels inside the discharge-diagnosis section:
+#   "Secondary:" -> Neoplasm Metastasis;  "Primary:" -> primary neoplasm
+AMBIGUOUS_SPANS = {"ed", "ra", "ms", "rr", "primary", "secondary"}
+
+# NER sometimes swallows the negation cue into the entity ("no fevers"). ConText then sees no
+# cue outside the span and leaves it affirmed, so we flag these spans as negated ourselves.
+NEG_PREFIX_RE = re.compile(r"^(no|not|without|denies|denied|negative for)\s+", re.IGNORECASE)
 
 # Generic concepts that carry no patient-specific meaning (pilot top-40 review).
 CUI_STOPLIST = {
@@ -246,12 +252,15 @@ def extract(notes, nlp, lookup, batch_size: int, audit_rate: float, seed: int, p
                 kept = [t for t in tuis if t in KEEP_TUIS]
                 if not kept:
                     continue
+                neg_prefix = bool(NEG_PREFIX_RE.match(ent.text))
+                if neg_prefix and not ent._.is_negated:
+                    stats["negated_by_prefix_rule"] += 1
                 rec = dict(
                     note_id=note["note_id"], subject_id=int(note["subject_id"]),
                     hadm_id=int(float(note["hadm_id"])) if note["hadm_id"] else None,
                     note_type=note["note_type"], section=section, span=ent.text,
                     cui=cui, cui_name=name, tui=kept[0], link_score=round(score, 3),
-                    negated=bool(ent._.is_negated), uncertain=bool(ent._.is_uncertain),
+                    negated=bool(ent._.is_negated) or neg_prefix, uncertain=bool(ent._.is_uncertain),
                     historical=bool(ent._.is_historical),
                     hypothetical=bool(ent._.is_hypothetical), family=bool(ent._.is_family),
                 )
@@ -325,6 +334,7 @@ def write_report(df: pl.DataFrame, stats: Counter, out: Path, args) -> str:
         f"Entity mentions: {stats['mentions_all']:,} found, {stats['mentions_linked']:,} linked to UMLS, "
         f"{stats['dropped_ambiguous_abbrev']:,} dropped as ambiguous abbreviations, "
         f"{stats['dropped_generic_cui']:,} dropped as generic concepts, "
+        f"{stats['negated_by_prefix_rule']:,} set to negated by the in-span cue rule, "
         f"{df.height:,} kept after semantic-type filter",
         "",
     ]
