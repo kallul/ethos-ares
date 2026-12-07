@@ -1,36 +1,42 @@
 #!/usr/bin/env bash
-# Step 4 full run: concept extraction over all MIMIC-IV-Note notes, as a gentle background job.
+# Step 4 full run: concept extraction over all MIMIC-IV-Note notes, as a background job.
 #
 #   bash scripts/notes/run_concepts_full.sh            # start (or resume) in the background
-#   tail -n 3 logs/concepts_full.log                   # check progress
-#   pkill -f extract_concepts.py                       # stop; rerun the start command to resume
+#   tail -n 3 logs/concepts_full*.log                  # check progress
+#   pkill -f "extract_concepts.py --note-dir"          # stop; rerun the start command to resume
 #
-# Design (after a 3-process run froze a 24 GB MacBook):
-#   * ONE process at a time: shards 0,1,2 run one after another, so the UMLS index is in memory once.
-#   * nice -n 19 and one thread per library: the Mac stays usable while it runs.
-#   * nohup: the job keeps running if you close the terminal window.
-#   * caffeinate -i: the Mac does not idle-sleep while it runs (lid open, on power).
-#   * Each shard saves 20,000-note chunks; a restart skips finished chunks, so stop/resume freely.
-# Expect about 24 h of processing in total; it can be spread over several sessions.
+# Settings (environment variables):
+#   NOTE_DIR  folder with radiology.csv.gz and discharge.csv.gz (default: the MacBook location)
+#   K         number of shards (default 3; keep it fixed between restarts so chunks are reused)
+#   PARALLEL  shards running at the same time (default 1). Each process needs ~6-8 GB RAM.
+#             MacBook 24 GB: PARALLEL=1.  Cluster with 118 GB: K=8 PARALLEL=8.
+# Each shard saves 20,000-note chunks; a restart skips finished chunks.
 set -euo pipefail
-K=3   # keep at 3 so chunks from any earlier 3-shard attempt are reused
-NOTE_DIR="$HOME/PhD_ULisboa/Clinical Datasets/MIMIC/mimic-iv-note-2.2/note"
+NOTE_DIR="${NOTE_DIR:-$HOME/PhD_ULisboa/Clinical Datasets/MIMIC/mimic-iv-note-2.2/note}"
+K="${K:-3}"
+PARALLEL="${PARALLEL:-1}"
 OUT=data/notes/concepts
-LOG=logs/concepts_full.log
 mkdir -p "$OUT" logs
+[ -f "$NOTE_DIR/radiology.csv.gz" ] || { echo "Not found: $NOTE_DIR/radiology.csv.gz (set NOTE_DIR)"; exit 1; }
 
 if pgrep -f "extract_concepts.py --note-dir" > /dev/null; then
-  echo "A concept extraction job is already running. Check: tail -n 3 $LOG"; exit 1
+  echo "A concept extraction job is already running. Check: tail -n 3 logs/concepts_full*.log"; exit 1
 fi
 
+KEEPAWAKE=""; command -v caffeinate > /dev/null && KEEPAWAKE="caffeinate -i"   # macOS only
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 POLARS_MAX_THREADS=2
-nohup caffeinate -i nice -n 19 bash -c '
-  for ((i = 0; i < '"$K"'; i++)); do
-    echo "=== shard $i of '"$K"' started $(date) ==="
-    python scripts/notes/extract_concepts.py --note-dir "'"$NOTE_DIR"'" --out-dir "'"$OUT"'" \
-      --all --num-shards '"$K"' --shard "$i" || exit 1
-  done
-  echo "=== ALL SHARDS FINISHED $(date) ==="
-' >> "$LOG" 2>&1 &
-echo "Started in the background (pid $!). You can close this window."
-echo "Progress:  tail -n 3 $LOG      Stop:  pkill -f extract_concepts.py"
+export NOTE_DIR OUT K
+for ((w = 0; w < PARALLEL; w++)); do
+  LOG="logs/concepts_full_w${w}.log"
+  # worker w handles shards w, w+PARALLEL, w+2*PARALLEL, ... one after another
+  nohup $KEEPAWAKE nice -n 19 bash -c '
+    for ((i = '"$w"'; i < K; i += '"$PARALLEL"')); do
+      echo "=== shard $i of $K started $(date) ==="
+      python scripts/notes/extract_concepts.py --note-dir "$NOTE_DIR" --out-dir "$OUT" \
+        --all --num-shards "$K" --shard "$i" || exit 1
+    done
+    echo "=== WORKER FINISHED $(date) ==="
+  ' >> "$LOG" 2>&1 &
+  echo "worker $w started (pid $!), log: $LOG"
+done
+echo "Running in the background; you can close this window or log out."
