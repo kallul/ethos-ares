@@ -385,6 +385,13 @@ def parse_quotas(s: str) -> dict[str, int]:
     return q
 
 
+def load_subjects(meds_dir: Path) -> set[int]:
+    files = sorted(Path(meds_dir).expanduser().glob("data/**/*.parquet"))
+    if not files:
+        raise SystemExit(f"No MEDS parquet files under {meds_dir}/data")
+    return set(pl.scan_parquet(files).select("subject_id").unique().collect()["subject_id"].to_list())
+
+
 SCHEMA = {"note_id": pl.Utf8, "subject_id": pl.Int64, "hadm_id": pl.Int64, "note_type": pl.Utf8,
           "section": pl.Utf8, "span": pl.Utf8, "cui": pl.Utf8, "cui_name": pl.Utf8, "tui": pl.Utf8,
           "link_score": pl.Float64, "negated": pl.Boolean, "uncertain": pl.Boolean, "historical": pl.Boolean,
@@ -399,6 +406,10 @@ def run_full(args, note_dir: Path, out: Path, nlp, lookup) -> None:
     import json
 
     notes = (n for n in iter_notes(note_dir) if in_shard(n["note_id"], args.shard, args.num_shards))
+    if args.subjects_from:
+        keep = load_subjects(args.subjects_from)
+        print(f"Restricting to {len(keep):,} subjects from {args.subjects_from}", flush=True)
+        notes = (n for n in notes if int(n["subject_id"]) in keep)
     total, t0 = Counter(), time.time()
     for k in itertools.count():
         chunk = list(itertools.islice(notes, args.chunk_notes))
@@ -434,6 +445,8 @@ def main(argv=None, pipeline_builder=build_pipeline) -> None:
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--audit-rate", type=float, default=None, help="share of mentions copied to audit.csv")
     ap.add_argument("--seed", type=int, default=13)
+    ap.add_argument("--subjects-from", type=Path, default=None,
+                    help="full run: only notes of subjects in this MEDS dataset (e.g. the demo)")
     ap.add_argument("--chunk-notes", type=int, default=20000, help="full run: notes per saved chunk")
     args = ap.parse_args(argv)
 
@@ -444,6 +457,8 @@ def main(argv=None, pipeline_builder=build_pipeline) -> None:
     print("Loading NLP pipeline (first run downloads the UMLS linker, ~1 GB)...", flush=True)
     nlp, lookup = pipeline_builder(args.link_threshold)
 
+    if args.subjects_from and not args.all:
+        raise SystemExit("--subjects-from needs --all")
     if args.all:
         run_full(args, note_dir, out, nlp, lookup)
         return
