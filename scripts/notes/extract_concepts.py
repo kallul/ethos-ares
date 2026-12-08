@@ -131,7 +131,11 @@ KEEP_TUIS = {
 #   "MS" mental status -> Multiple sclerosis;  "RR" respiratory rate -> RR genotype
 # and sub-labels inside the discharge-diagnosis section:
 #   "Secondary:" -> Neoplasm Metastasis;  "Primary:" -> primary neoplasm
-AMBIGUOUS_SPANS = {"ed", "ra", "ms", "rr", "primary", "secondary"}
+#   radiology "SVC" superior vena cava -> Slow vital capacity (demo run, Dec 2026)
+AMBIGUOUS_SPANS = {"ed", "ra", "ms", "rr", "primary", "secondary", "svc"}
+
+# Concepts dropped by name: what was measured, not what was found ("heart size is normal").
+CUI_NAME_STOPLIST = {"heart size"}
 
 # NER sometimes swallows the negation cue into the entity ("no fevers"). ConText then sees no
 # cue outside the span and leaves it affirmed, so we flag these spans as negated ourselves.
@@ -248,7 +252,7 @@ def extract(notes, nlp, lookup, batch_size: int, audit_rate: float, seed: int, p
                 if ent.text.strip().lower() in AMBIGUOUS_SPANS:
                     stats["dropped_ambiguous_abbrev"] += 1
                     continue
-                if cui in CUI_STOPLIST:
+                if cui in CUI_STOPLIST or name.lower() in CUI_NAME_STOPLIST:
                     stats["dropped_generic_cui"] += 1
                     continue
                 kept = [t for t in tuis if t in KEEP_TUIS]
