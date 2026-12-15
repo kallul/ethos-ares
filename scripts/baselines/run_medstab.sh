@@ -37,6 +37,14 @@ if [ -z "${MEDSTAB_GROUP:-}" ]; then
 fi
 PGID=$(ps -o pgid= -p $$ | tr -d ' ')
 
+# Only one run per output folder: two runs on the same tasks race on (and delete) each other's caches.
+mkdir -p "$ROOT"
+exec 9>"$ROOT/.run.lock"
+if ! flock -n 9; then
+  echo "Another run_medstab.sh is already running on $ROOT (see: pgrep -af run_medstab). Not starting a second one."
+  exit 1
+fi
+
 # Memory watchdog: every 3 s, stop the whole run if available memory drops below MIN_FREE_GB (protects the
 # shared node: tamega went down when four trials built their training matrices at once). It also keeps the
 # lowest available memory seen, reported after each step, to size N_JOBS.
