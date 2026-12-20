@@ -25,7 +25,8 @@ TASKS=${TASKS:-"hospital_mortality_L0 icu_admission_L0 prolonged_stay_L0 composi
 CONF=$(cd "$(dirname "$0")" && pwd)/medstab_conf
 declare -A SRC=( [b0]=data/mimic-2.2-meds-ed
                  [ms]=data/mimic-2.2-meds-ed-notes-s       [mc]=data/mimic-2.2-meds-ed-notes-c
-                 [cs]=data/mimic-2.2-meds-ed-concepts-s    [cc]=data/mimic-2.2-meds-ed-concepts-c )
+                 [cs]=data/mimic-2.2-meds-ed-concepts-s    [cc]=data/mimic-2.2-meds-ed-concepts-c
+                 [ch]=data/mimic-2.2-meds-ed-concepts-h )  # ch: radiology at charttime, discharge summaries at storetime
 
 log() { echo "[$(date '+%F %T')] $*"; }
 
@@ -88,6 +89,7 @@ for v in $VARIANTS; do
       meds-tab-tabularize-time-series "${COMMON[@]}"
       touch "$OUT/.tabularized"
     fi
+    if [ -n "${TABULARIZE_ONLY:-}" ]; then log "$v/$t: tabularized (TABULARIZE_ONLY: no sweep)"; continue; fi
     if ! ls "$ROOT/models/$v/$t"/*/best_trial/held_out_predictions.parquet >/dev/null 2>&1; then
       # Build this task's train/tuning/held-out matrix caches in ONE process first (a 1-round model), so the
       # parallel trials only read them (memory-mapped) instead of each building its own copy at once.
@@ -109,6 +111,7 @@ for v in $VARIANTS; do
   done
 done
 
+[ -n "${TABULARIZE_ONLY:-}" ] && { log "all done (TABULARIZE_ONLY)"; exit 0; }
 log "evaluate"
 python scripts/baselines/evaluate_medstab.py --models "$ROOT/models" --ref b0 --n-boot "$N_BOOT" --out results/medstab_xgb
 log "all done"

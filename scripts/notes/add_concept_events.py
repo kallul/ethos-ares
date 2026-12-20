@@ -125,6 +125,12 @@ def main() -> None:
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--placement", choices=["storetime", "charttime"], required=True)
     ap.add_argument("--note-types", default="RR,AR,DS")
+    ap.add_argument("--charttime-types", default="",
+                    help="with --placement storetime: comma-separated note types placed at charttime instead "
+                         "(e.g. RR,AR for the hybrid variant C-h: radiology at chart time, discharge summaries at "
+                         "store time)")
+    ap.add_argument("--vocab-from", type=Path, default=None,
+                    help="concept_vocab.csv of another variant, to use the same concept vocabulary")
     ap.add_argument("--vocab-size", type=int, default=1000)
     ap.add_argument("--min-notes", type=int, default=20, help="min train notes for a concept to enter the vocabulary")
     ap.add_argument("--max-per-note", type=int, default=24)
@@ -139,7 +145,22 @@ def main() -> None:
         shutil.rmtree(a.out_dir)
 
     print("Loading notes and concepts...")
-    notes = load_notes(a.notes, a.placement, a.note_types.split(","))
+    types = a.note_types.split(",")
+    chart_types = [t for t in a.charttime_types.split(",") if t]
+    if chart_types and a.placement != "storetime":
+        raise SystemExit("--charttime-types needs --placement storetime")
+    if set(chart_types) - set(types):
+        raise SystemExit(f"--charttime-types {chart_types} must be a subset of --note-types {types}")
+    if not chart_types:
+        notes = load_notes(a.notes, a.placement, types)
+    else:
+        store_types = [t for t in types if t not in chart_types]
+        parts = [load_notes(a.notes, "charttime", chart_types)]
+        if store_types:
+            parts.insert(0, load_notes(a.notes, "storetime", store_types))
+        notes = pl.concat(parts)
+    placement = a.placement if not chart_types else f"storetime, charttime for {','.join(chart_types)}"
+    print(f"  placement: {placement}; {notes.height:,} notes")
     concepts = load_concepts(a.concepts).join(notes.select("note_id"), on="note_id", how="semi")
     train_files = sorted((a.meds_dir / "data" / "train").glob("*.parquet"))
     if not train_files:
@@ -147,13 +168,17 @@ def main() -> None:
     train_subjects = (pl.scan_parquet(train_files).select(pl.col("subject_id").cast(notes.schema["subject_id"]))
                       .unique().collect())
 
-    vocab = build_vocab(concepts, notes, train_subjects, a.vocab_size, a.min_notes)
-    print(f"  vocabulary: {vocab.height:,} concepts (from train notes, >= {a.min_notes} notes each)")
+    if a.vocab_from:
+        vocab = pl.read_csv(a.vocab_from, schema_overrides={"cui": pl.Utf8})
+        print(f"  vocabulary: {vocab.height:,} concepts, taken from {a.vocab_from}")
+    else:
+        vocab = build_vocab(concepts, notes, train_subjects, a.vocab_size, a.min_notes)
+        print(f"  vocabulary: {vocab.height:,} concepts (from train notes, >= {a.min_notes} notes each)")
     sel = select_note_concepts(concepts, vocab, a.max_per_note)
 
     a.out_dir.mkdir(parents=True)
     vocab.write_csv(a.out_dir / "concept_vocab.csv")
-    report = {"placement": a.placement, "vocab_size": vocab.height, "max_per_note": a.max_per_note,
+    report = {"placement": placement, "vocab_from": str(a.vocab_from) if a.vocab_from else None, "vocab_size": vocab.height, "max_per_note": a.max_per_note,
               "min_notes": a.min_notes, "mentions_in_vocab_share":
               round(concepts.join(vocab.select("cui"), on="cui", how="semi").height / max(concepts.height, 1), 4),
               "splits": {}}
